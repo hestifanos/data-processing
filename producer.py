@@ -1,68 +1,103 @@
-from google.cloud import pubsub_v1
+import argparse
 import csv
 import json
-import glob
+import logging
 import os
 import time
+from pathlib import Path
+
+from google.cloud import pubsub_v1
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 
-TOPIC_NAME = "processed"
-CSV_FILE = "Labels.csv"
+def parse_optional_float(value: str | None) -> float | None:
+    if value is None or not value.strip():
+        return None
+    return float(value)
 
 
-def load_credentials():
-    """Load the first JSON service account file found in the directory."""
-    files = glob.glob("*.json")
-    if not files:
-        raise FileNotFoundError("Service account JSON key not found.")
-    os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = files[0]
-    print(f"Using credentials file: {files[0]}")
+def build_record(row: dict[str, str | None]) -> dict[str, object]:
+    return {
+        "time": parse_optional_float(row.get("time")),
+        "profile_name": row.get("profileName"),
+        "temperature": parse_optional_float(row.get("temperature")),
+        "humidity": parse_optional_float(row.get("humidity")),
+        "pressure": parse_optional_float(row.get("pressure")),
+    }
 
 
-def safe_float(value):
-    """Safely convert value to float or return None."""
-    return float(value) if value else None
-
-
-def publish_csv(project_id):
+def publish_csv(
+    project_id: str,
+    topic_name: str,
+    csv_path: Path,
+    interval_seconds: float,
+) -> None:
     publisher = pubsub_v1.PublisherClient()
-    topic_path = publisher.topic_path(project_id, TOPIC_NAME)
+    topic_path = publisher.topic_path(project_id, topic_name)
+    failures = 0
 
-    print(f"Publishing messages to {topic_path}\n")
+    with csv_path.open(newline="", encoding="utf-8") as csv_file:
+        reader = csv.DictReader(csv_file)
+        required_columns = {"time", "profileName", "temperature", "humidity", "pressure"}
+        missing_columns = required_columns.difference(reader.fieldnames or [])
+        if missing_columns:
+            missing = ", ".join(sorted(missing_columns))
+            raise ValueError(f"CSV is missing required columns: {missing}")
 
-    with open(CSV_FILE, newline='', encoding="utf-8") as csvfile:
-        reader = csv.DictReader(csvfile)
-
-        for row in reader:
+        for line_number, row in enumerate(reader, start=2):
             try:
-                record = {
-                    "time": safe_float(row.get("time")),
-                    "profile_name": row.get("profileName"),
-                    "temperature": safe_float(row.get("temperature")),
-                    "humidity": safe_float(row.get("humidity")),
-                    "pressure": safe_float(row.get("pressure")),
-                }
+                record = build_record(row)
+                data = json.dumps(record, allow_nan=False).encode("utf-8")
+                publisher.publish(topic_path, data).result()
+            except (TypeError, ValueError, TimeoutError) as error:
+                failures += 1
+                logger.error("Could not publish CSV line %d: %s", line_number, error)
+                continue
 
-                message_data = json.dumps(record).encode("utf-8")
+            logger.info("Published CSV line %d", line_number)
+            if interval_seconds:
+                time.sleep(interval_seconds)
 
-                future = publisher.publish(topic_path, message_data)
-                future.result()  # Wait for publish confirmation
-
-                print("Published:", record)
-                time.sleep(0.2)
-
-            except Exception as e:
-                print("Failed to publish record:", e)
+    if failures:
+        raise RuntimeError(f"Failed to publish {failures} CSV record(s).")
 
 
-def main():
-    project_id = "cedar-freedom-478620-g6"
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Publish smart-meter CSV rows to Pub/Sub.")
+    parser.add_argument(
+        "--project",
+        default=os.environ.get("GCP_PROJECT_ID"),
+        help="Google Cloud project ID (or set GCP_PROJECT_ID).",
+    )
+    parser.add_argument(
+        "--topic",
+        default=os.environ.get("PUBSUB_TOPIC_ID", "smartMeter-sub"),
+        help="Pub/Sub topic ID (or set PUBSUB_TOPIC_ID).",
+    )
+    parser.add_argument(
+        "--csv",
+        type=Path,
+        default=Path(__file__).with_name("Labels.csv"),
+        help="Input CSV file.",
+    )
+    parser.add_argument(
+        "--interval",
+        type=float,
+        default=0.2,
+        help="Delay between published messages in seconds.",
+    )
+    args = parser.parse_args()
 
-    if not project_id:
-        raise ValueError("project_id must be set.")
+    if not args.project:
+        parser.error("Set GCP_PROJECT_ID or pass --project.")
+    if not args.topic.strip():
+        parser.error("The topic ID cannot be empty.")
+    if args.interval < 0:
+        parser.error("--interval cannot be negative.")
 
-    load_credentials()
-    publish_csv(project_id)
+    publish_csv(args.project, args.topic, args.csv, args.interval)
 
 
 if __name__ == "__main__":
